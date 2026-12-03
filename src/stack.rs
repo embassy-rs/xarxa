@@ -4973,7 +4973,7 @@ pub(crate) mod test {
         stack.udp_socket(handle).bind(7, ListenSocketAddr::UNSPECIFIED).unwrap();
         inject(&mut stack, &rx, packet.clone());
         assert_eq!(tx.borrow().len(), 1);
-        assert_eq!(&stack.udp_socket(handle).recv().unwrap()[..], b"echo?");
+        assert_eq!(&stack.udp_socket(handle).recv().unwrap().buf[..], b"echo?");
     }
 
     #[test]
@@ -5067,8 +5067,8 @@ pub(crate) mod test {
 
         let mut socket = stack.udp_socket(handle);
         let recv = socket.recv().unwrap();
-        assert_eq!(&*recv, b"echo?");
-        assert_eq!(recv.meta().remote_addr, SocketAddr::new(REMOTE_V6.into(), 4000));
+        assert_eq!(&recv.buf[..], b"echo?");
+        assert_eq!(recv.meta.remote_addr, SocketAddr::new(REMOTE_V6.into(), 4000));
     }
 
     #[test]
@@ -5284,9 +5284,9 @@ pub(crate) mod test {
             ipv4_packet(REMOTE_V4, OUR_V4, IpProtocol::Udp, &datagram),
         );
         let packet = stack.udp_socket(handle).recv().unwrap();
-        assert_eq!(&*packet, b"sync");
-        assert_eq!(packet.meta().meta.id, 0x1111);
-        assert_eq!(packet.meta().meta.timestamp, Some(RX_STAMP));
+        assert_eq!(&packet.buf[..], b"sync");
+        assert_eq!(packet.meta.meta.id, 0x1111);
+        assert_eq!(packet.meta.meta.timestamp, Some(RX_STAMP));
 
         // Egress: socket → driver, with a transmit timestamp requested.
         let mut meta: crate::udp::UdpMetadata = SocketAddr::new(REMOTE_V4.into(), 319).into();
@@ -7540,7 +7540,7 @@ pub(crate) mod test {
             .bind(5000, ListenSocketAddr::UNSPECIFIED)
             .unwrap();
         inject(&mut stack, &rx, packet.clone());
-        assert_eq!(&stack.udp_socket(handle).recv().unwrap()[..], b"hello");
+        assert_eq!(&stack.udp_socket(handle).recv().unwrap().buf[..], b"hello");
 
         let (mut stack, rx, _tx) = test_stack(Medium::Ip);
         let handle = stack.add_udp_socket().unwrap();
@@ -8279,9 +8279,9 @@ pub(crate) mod test {
         {
             let mut socket = stack.udp_socket(udp);
             let recv = socket.recv().unwrap();
-            assert_eq!(&*recv, b"hello");
-            assert_eq!(recv.meta().remote_addr, SocketAddr::new(REMOTE_V4.into(), 67));
-            assert_eq!(recv.meta().local_addr, Some(OUR_V4.into()));
+            assert_eq!(&recv.buf[..], b"hello");
+            assert_eq!(recv.meta.remote_addr, SocketAddr::new(REMOTE_V4.into(), 67));
+            assert_eq!(recv.meta.local_addr, Some(OUR_V4.into()));
         }
         assert!(!stack.udp_socket(udp).can_recv());
         let copy = stack.raw_socket(raw).recv().unwrap();
@@ -8838,9 +8838,9 @@ pub(crate) mod test {
             {
                 let mut socket = stack.udp_socket(udp);
                 let recv = socket.recv().unwrap();
-                assert_eq!(&*recv, b"abcdef");
-                assert_eq!(recv.meta().remote_addr, SocketAddr::new(REMOTE_V4.into(), 67));
-                assert_eq!(recv.meta().local_addr, Some(Ipv4Addr::BROADCAST.into()));
+                assert_eq!(&recv.buf[..], b"abcdef");
+                assert_eq!(recv.meta.remote_addr, SocketAddr::new(REMOTE_V4.into(), 67));
+                assert_eq!(recv.meta.local_addr, Some(Ipv4Addr::BROADCAST.into()));
             }
 
             let datagram = udp_datagram(REMOTE_V6.into(), 67, IPV6_LINK_LOCAL_ALL_NODES.into(), 68, b"abcdef");
@@ -8857,9 +8857,9 @@ pub(crate) mod test {
             {
                 let mut socket = stack.udp_socket(udp);
                 let recv = socket.recv().unwrap();
-                assert_eq!(&*recv, b"abcdef");
-                assert_eq!(recv.meta().remote_addr, SocketAddr::new(REMOTE_V6.into(), 67));
-                assert_eq!(recv.meta().local_addr, Some(IPV6_LINK_LOCAL_ALL_NODES.into()));
+                assert_eq!(&recv.buf[..], b"abcdef");
+                assert_eq!(recv.meta.remote_addr, SocketAddr::new(REMOTE_V6.into(), 67));
+                assert_eq!(recv.meta.local_addr, Some(IPV6_LINK_LOCAL_ALL_NODES.into()));
             }
             assert!(tx.borrow().is_empty(), "{medium:?}");
         }
@@ -9565,7 +9565,7 @@ pub(crate) mod test {
             .push_back(ipv4_packet(REMOTE_V4, OUR_V4, IpProtocol::Udp, &datagram));
         stack.poll(retry);
         assert!(slot.borrow().is_some());
-        assert_eq!(&stack.udp_socket(udp).recv().unwrap()[..], b"hi");
+        assert_eq!(&stack.udp_socket(udp).recv().unwrap().buf[..], b"hi");
     }
 
     /// A stack only takes buffers of its own pool.

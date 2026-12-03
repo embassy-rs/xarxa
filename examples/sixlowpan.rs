@@ -51,6 +51,7 @@ use std::os::unix::io::AsRawFd;
 use static_cell::ConstStaticCell;
 use xarxa::driver_impls::{RawSocketDriver, wait};
 use xarxa::time::Instant;
+use xarxa::udp::RecvPacket;
 use xarxa::wire::{HardwareAddress, Ieee802154Address, Ieee802154Pan, ListenSocketAddr};
 use xarxa::{Stack, StaticPool};
 
@@ -97,11 +98,10 @@ fn main() {
         // Echo received datagrams back to their sender.
         let mut socket = stack.udp_socket(udp_handle);
         while let Ok(packet) = socket.recv() {
-            let meta = packet.meta();
-            log::info!("udp: echoing {} octets to {}", packet.payload().len(), meta);
-            let data = packet.payload().to_vec();
-            drop(packet); // free the buffer before sending
-            socket.send_slice(&data, meta.remote_addr).unwrap();
+            let RecvPacket { buf, meta } = packet;
+            log::info!("udp: echoing {} octets to {}", buf.len(), meta);
+            // Zero-copy: send the buffer it arrived in straight back.
+            socket.send_buf(buf, meta.remote_addr).unwrap();
         }
 
         // Accept every queued connection attempt into a fresh socket.

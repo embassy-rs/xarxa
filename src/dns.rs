@@ -374,15 +374,15 @@ impl DnsClient {
                 Err(_) => continue,
             };
 
-            let remote = pkt.meta().remote_addr;
+            let remote = pkt.meta.remote_addr;
             if !self.accepts(remote) {
                 trace!("dns packet from unexpected source {}", remote);
                 continue;
             }
 
-            trace!("receiving {} octets from {}", pkt.len(), remote);
+            trace!("receiving {} octets from {}", pkt.buf.len(), remote);
 
-            let p = match Packet::new_checked(pkt.payload_mut()) {
+            let p = match Packet::new_checked(&mut pkt.buf[..]) {
                 Ok(x) => x,
                 Err(_) => {
                     trace!("dns packet malformed");

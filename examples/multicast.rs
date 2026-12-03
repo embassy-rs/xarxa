@@ -78,7 +78,7 @@ fn main() {
 
         let mut socket = stack.udp_socket(udp_handle);
         while let Ok(packet) = socket.recv() {
-            println!("mDNS traffic: {} UDP bytes from {}", packet.len(), packet.meta());
+            println!("mDNS traffic: {} UDP bytes from {}", packet.buf.len(), packet.meta);
         }
 
         // Zero if the deadline has already passed.

@@ -9,7 +9,7 @@
 use crate::config::{UDP_RX_QUEUE_COUNT, UDP_SOCKET_COUNT};
 use crate::storage::BoundedDeque;
 use core::fmt;
-use core::ops::{Deref, Range};
+use core::ops::Range;
 
 use crate::buffers::Buf;
 use crate::driver::DriverBuf;
@@ -291,44 +291,17 @@ impl UdpSocketState {
 
 /// A received UDP datagram.
 ///
-/// Returned by [`UdpSocket::recv`]. Derefs to the UDP payload.
+/// Returned by [`UdpSocket::recv`].
 ///
-/// This is zero-copy, it contains the owned buffer the packet arrived in. Dropping it frees the buffer.
+/// This is zero-copy: `buf` is the buffer the packet arrived in. You can keep it around,
+/// or send it again to this socket or another one with [`UdpSocket::send_buf`].
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[derive(Debug)]
 pub struct RecvPacket {
-    buf: Buf,
-    meta: UdpMetadata,
-    payload: Range<usize>,
-}
-
-impl RecvPacket {
-    fn new(mut buf: Buf) -> Self {
-        let (meta, payload) = parse_datagram(&mut buf);
-        Self { buf, meta, payload }
-    }
-
+    /// The packet buffer. Contains just the UDP payload.
+    pub buf: Buf,
     /// The datagram's metadata: remote and local address.
-    pub fn meta(&self) -> UdpMetadata {
-        self.meta
-    }
-
-    /// The UDP payload.
-    pub fn payload(&self) -> &[u8] {
-        &self.buf[self.payload.clone()]
-    }
-
-    /// The UDP payload, mutable.
-    pub fn payload_mut(&mut self) -> &mut [u8] {
-        &mut self.buf[self.payload.clone()]
-    }
-}
-
-impl Deref for RecvPacket {
-    type Target = [u8];
-    fn deref(&self) -> &Self::Target {
-        self.payload()
-    }
+    pub meta: UdpMetadata,
 }
 
 /// Parse the addresses and the payload location out of a queued datagram (a full IP
@@ -700,8 +673,11 @@ impl UdpSocket<'_, '_> {
         if let Some((error, remote)) = state.pending_error.take() {
             return Err(RecvError::IcmpError { error, remote });
         }
-        let buf = state.rx_queue.pop_front().ok_or(RecvError::Exhausted)?;
-        Ok(RecvPacket::new(buf))
+        let mut buf = state.rx_queue.pop_front().ok_or(RecvError::Exhausted)?;
+        let (meta, payload) = parse_datagram(&mut buf);
+        buf.pull_front(payload.start);
+        buf.set_len(payload.len());
+        Ok(RecvPacket { buf, meta })
     }
 
     /// Dequeue a received datagram, copying the payload into the given slice, and
@@ -717,13 +693,12 @@ impl UdpSocket<'_, '_> {
     /// - `IcmpError`: with the `icmp-errors` feature, if an ICMP error is
     ///   pending. See [recv](#method.recv).
     pub fn recv_slice(&mut self, data: &mut [u8]) -> Result<(usize, UdpMetadata), RecvError> {
-        let packet = self.recv()?;
-        let payload = packet.payload();
-        if data.len() < payload.len() {
+        let RecvPacket { buf, meta } = self.recv()?;
+        if data.len() < buf.len() {
             return Err(RecvError::Truncated);
         }
-        data[..payload.len()].copy_from_slice(payload);
-        Ok((payload.len(), packet.meta()))
+        data[..buf.len()].copy_from_slice(&buf);
+        Ok((buf.len(), meta))
     }
 
     /// Peek at the next received datagram without dequeueing it, returning its
@@ -1597,7 +1572,7 @@ mod test {
             .unwrap();
 
         deliver(&mut stack, REMOTE_ADDR, REMOTE_PORT, b"yes");
-        assert_eq!(&stack.udp_socket(handle).recv().unwrap()[..], b"yes");
+        assert_eq!(&stack.udp_socket(handle).recv().unwrap().buf[..], b"yes");
     }
 
     #[test]
@@ -1656,7 +1631,7 @@ mod test {
 
         // Matching the connected remote: delivered.
         deliver(&mut stack, REMOTE_ADDR, REMOTE_PORT, b"yes");
-        assert_eq!(&stack.udp_socket(handle).recv().unwrap()[..], b"yes");
+        assert_eq!(&stack.udp_socket(handle).recv().unwrap().buf[..], b"yes");
 
         // Wrong source address or port: filtered out.
         deliver(&mut stack, OTHER_ADDR, REMOTE_PORT, b"no");
@@ -1674,8 +1649,8 @@ mod test {
         deliver(&mut stack, REMOTE_ADDR, REMOTE_PORT, b"a");
         deliver(&mut stack, REMOTE_ADDR, REMOTE_PORT + 1, b"b");
         deliver(&mut stack, OTHER_ADDR, REMOTE_PORT, b"no");
-        assert_eq!(&stack.udp_socket(handle).recv().unwrap()[..], b"a");
-        assert_eq!(&stack.udp_socket(handle).recv().unwrap()[..], b"b");
+        assert_eq!(&stack.udp_socket(handle).recv().unwrap().buf[..], b"a");
+        assert_eq!(&stack.udp_socket(handle).recv().unwrap().buf[..], b"b");
         assert!(!stack.udp_socket(handle).can_recv());
     }
 
@@ -1756,18 +1731,18 @@ mod test {
         deliver_to(&mut stack, REMOTE_ADDR, REMOTE_PORT, BCAST, b"bcast");
         deliver_to(&mut stack, REMOTE_ADDR, REMOTE_PORT, GROUP, b"group");
         assert!(!stack.udp_socket(h_addr).can_recv());
-        assert_eq!(&stack.udp_socket(h_group).recv().unwrap()[..], b"group");
+        assert_eq!(&stack.udp_socket(h_group).recv().unwrap().buf[..], b"group");
         assert!(!stack.udp_socket(h_group).can_recv());
 
         // Unicast to its own address still arrives.
         deliver(&mut stack, REMOTE_ADDR, REMOTE_PORT, b"unicast");
-        assert_eq!(&stack.udp_socket(h_addr).recv().unwrap()[..], b"unicast");
+        assert_eq!(&stack.udp_socket(h_addr).recv().unwrap().buf[..], b"unicast");
 
         // A wildcard socket takes broadcast, and beats nothing else on the port.
         let h_any = stack.add_udp_socket().unwrap();
         stack.udp_socket(h_any).bind(LOCAL_PORT, ANY).unwrap();
         deliver_to(&mut stack, REMOTE_ADDR, REMOTE_PORT, BCAST, b"bcast2");
-        assert_eq!(&stack.udp_socket(h_any).recv().unwrap()[..], b"bcast2");
+        assert_eq!(&stack.udp_socket(h_any).recv().unwrap().buf[..], b"bcast2");
         assert!(!stack.udp_socket(h_addr).can_recv());
     }
 
@@ -1794,11 +1769,11 @@ mod test {
         // To another local address: only the wildcard socket matches.
         deliver_to(&mut stack, REMOTE_ADDR, REMOTE_PORT, OTHER_ADDR, b"any");
 
-        assert_eq!(&stack.udp_socket(h_conn).recv().unwrap()[..], b"conn");
+        assert_eq!(&stack.udp_socket(h_conn).recv().unwrap().buf[..], b"conn");
         assert!(!stack.udp_socket(h_conn).can_recv());
-        assert_eq!(&stack.udp_socket(h_addr).recv().unwrap()[..], b"addr");
+        assert_eq!(&stack.udp_socket(h_addr).recv().unwrap().buf[..], b"addr");
         assert!(!stack.udp_socket(h_addr).can_recv());
-        assert_eq!(&stack.udp_socket(h_any).recv().unwrap()[..], b"any");
+        assert_eq!(&stack.udp_socket(h_any).recv().unwrap().buf[..], b"any");
         assert!(!stack.udp_socket(h_any).can_recv());
     }
 
@@ -1818,13 +1793,13 @@ mod test {
             .unwrap();
 
         deliver(&mut stack, REMOTE_ADDR, REMOTE_PORT, b"v4");
-        assert_eq!(&*stack.udp_socket(h_v4).recv().unwrap(), b"v4");
+        assert_eq!(&stack.udp_socket(h_v4).recv().unwrap().buf[..], b"v4");
         assert!(!stack.udp_socket(h_any).can_recv());
 
         stack.udp_socket(h_addr).bind((LOCAL_ADDR, LOCAL_PORT), ANY).unwrap();
 
         deliver(&mut stack, REMOTE_ADDR, REMOTE_PORT, b"addr");
-        assert_eq!(&stack.udp_socket(h_addr).recv().unwrap()[..], b"addr");
+        assert_eq!(&stack.udp_socket(h_addr).recv().unwrap().buf[..], b"addr");
         assert!(!stack.udp_socket(h_v4).can_recv());
         assert!(!stack.udp_socket(h_any).can_recv());
     }
@@ -1879,7 +1854,7 @@ mod test {
         let mut buf = queued_packet(b"abcdef");
         buf.meta_mut().id = 0x1234;
         socket.inner_mut().rx_enqueue(buf);
-        assert_eq!(socket.recv().unwrap().meta().meta.id, 0x1234);
+        assert_eq!(socket.recv().unwrap().meta.meta.id, 0x1234);
 
         // Egress: the metadata given to send reaches the device.
         let mut meta: UdpMetadata = SocketAddr::new(REMOTE_ADDR.into(), REMOTE_PORT).into();
@@ -1996,10 +1971,9 @@ mod test {
         assert!(socket.can_recv());
 
         let packet = socket.recv().unwrap();
-        assert_eq!(packet.payload(), b"abcdef");
-        assert_eq!(&*packet, b"abcdef");
+        assert_eq!(&packet.buf[..], b"abcdef");
         assert_eq!(
-            packet.meta(),
+            packet.meta,
             UdpMetadata {
                 remote_addr: SocketAddr::new(REMOTE_ADDR.into(), REMOTE_PORT),
                 local_addr: Some(LOCAL_ADDR.into()),
@@ -2121,6 +2095,47 @@ mod test {
         assert_eq!(returned.headroom(), 0);
         assert_eq!(returned.len(), returned.capacity());
         assert!(returned.iter().all(|b| *b == 0x5a));
+    }
+
+    #[test]
+    fn test_recv_buf_send_back() {
+        // A received buffer holds just the payload, with the headers it came
+        // with in its headroom, so it goes back out with `send_buf` unmoved.
+        let driver = TestDevice::new(Medium::Ip);
+        let tx = driver.tx.clone();
+        let room = driver.room.clone();
+        let mut stack = Stack::new(crate::buffers::test_pool(), 0x1234_5678_dead_beef);
+        let iface = driver.install(&mut stack, HardwareAddress::Ip);
+        stack
+            .iface(iface)
+            .add_ip_addr(IpCidr::new(LOCAL_ADDR.into(), 24))
+            .unwrap();
+        let handle = stack.add_udp_socket().unwrap();
+        stack.udp_socket(handle).bind(LOCAL_PORT, ANY).unwrap();
+        deliver(&mut stack, REMOTE_ADDR, REMOTE_PORT, b"abcdef");
+
+        let mut socket = stack.udp_socket(handle);
+        let RecvPacket { buf, meta } = socket.recv().unwrap();
+        assert_eq!(&buf[..], b"abcdef");
+        assert!(buf.headroom() >= IPV4_HEADER_LEN + UDP_HEADER_LEN);
+
+        let ptr = buf.as_ptr();
+        room.set(Some(0));
+        let (err, buf) = socket.send_buf(buf, meta.remote_addr).unwrap_err();
+        assert_eq!(err, SendError::DeviceBusy);
+        assert_eq!(buf.as_ptr(), ptr);
+
+        room.set(None);
+        tx.borrow_mut().clear();
+        socket.send_buf(buf, meta.remote_addr).unwrap();
+        let mut frames = tx.borrow_mut();
+        assert_eq!(frames.len(), 1);
+        check_udp_header(
+            &mut frames[0][IPV4_HEADER_LEN..],
+            LOCAL_ADDR.into(),
+            REMOTE_ADDR.into(),
+            b"abcdef",
+        );
     }
 
     #[test]
@@ -2249,9 +2264,9 @@ mod test {
         let mut socket = stack.udp_socket(handle);
         assert!(socket.can_recv());
         let packet = socket.recv().unwrap();
-        assert!(packet.is_empty());
+        assert!(packet.buf.is_empty());
         assert_eq!(
-            packet.meta(),
+            packet.meta,
             UdpMetadata {
                 remote_addr: SocketAddr::new(REMOTE_ADDR.into(), REMOTE_PORT),
                 local_addr: Some(LOCAL_ADDR.into()),
@@ -2308,7 +2323,7 @@ mod test {
         assert!(!stack.udp_socket(handle).can_recv());
 
         deliver_to_port(&mut stack, LOCAL_PORT, b"yes");
-        assert_eq!(&stack.udp_socket(handle).recv().unwrap()[..], b"yes");
+        assert_eq!(&stack.udp_socket(handle).recv().unwrap().buf[..], b"yes");
     }
 
     #[cfg(feature = "iface-bind")]
@@ -2378,7 +2393,7 @@ mod test {
 
         // On the bound interface: delivered.
         deliver_on(&mut stack, if1, REMOTE_ADDR, REMOTE_PORT, LOCAL_ADDR, b"yes");
-        assert_eq!(&stack.udp_socket(handle).recv().unwrap()[..], b"yes");
+        assert_eq!(&stack.udp_socket(handle).recv().unwrap().buf[..], b"yes");
     }
 
     #[cfg(feature = "iface-bind")]
@@ -2394,11 +2409,11 @@ mod test {
         stack.udp_socket(h_bound).bind(LOCAL_PORT, ANY).unwrap();
 
         deliver_on(&mut stack, if0, REMOTE_ADDR, REMOTE_PORT, LOCAL_ADDR, b"bound");
-        assert_eq!(&stack.udp_socket(h_bound).recv().unwrap()[..], b"bound");
+        assert_eq!(&stack.udp_socket(h_bound).recv().unwrap().buf[..], b"bound");
         assert!(!stack.udp_socket(h_any).can_recv());
 
         deliver_on(&mut stack, if1, REMOTE_ADDR, REMOTE_PORT, LOCAL_ADDR, b"any");
-        assert_eq!(&stack.udp_socket(h_any).recv().unwrap()[..], b"any");
+        assert_eq!(&stack.udp_socket(h_any).recv().unwrap().buf[..], b"any");
         assert!(!stack.udp_socket(h_bound).can_recv());
     }
 

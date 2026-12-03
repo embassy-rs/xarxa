@@ -4,7 +4,7 @@ exclude = ["bench", "xarxa_old"]
 
 [package]
 name = "xarxa"
-version = "0.1.0"
+version = "0.15.0"
 edition = "2024"
 description = "Network stack designed for embedded, real-time systems without a heap."
 documentation = "https://docs.rs/xarxa/"

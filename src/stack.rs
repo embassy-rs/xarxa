@@ -149,6 +149,35 @@ impl TxTimestampQueue {
 }
 
 impl StackInner {
+    /// A unicast frame addressed to us confirms that the neighbor it came from
+    /// is reachable at its link address (RFC 1122 section 2.3.2.1, positive
+    /// feedback; RFC 4861 section 7.3.1): the sender's entry when it is on-link,
+    /// else the gateway's entry when the frame came from the gateway's address.
+    /// Forwarded traffic never names the gateway, so without the second case the
+    /// gateway's entry expires under steady traffic and the next reply waits for
+    /// a fresh resolution. Only an existing entry with the same link address is
+    /// refreshed: nothing is created or moved.
+    #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+    pub(crate) fn confirm_reachable(
+        &mut self,
+        iface: &IfaceState<'_>,
+        src: IpAddr,
+        ll_src: HardwareAddress,
+        now: Instant,
+    ) {
+        let neighbor = if iface.in_same_network(&src) {
+            src
+        } else if let Some(route) = self.routes.lookup(IfaceBinding::Any, &src)
+            && route.iface == iface.handle
+        {
+            route.via_router
+        } else {
+            return;
+        };
+        self.neighbor_cache
+            .reset_expiry_if_existing((iface.handle, neighbor), ll_src, now);
+    }
+
     /// Whether the packet ingress is processing is one the stack made for
     /// itself. See [`local_ingress`](Self::local_ingress).
     #[inline(always)]
@@ -1925,11 +1954,8 @@ impl<'d> Stack<'d> {
             if let Some(eth_src) = eth_src
                 && dst == DstKind::Unicast
             {
-                self.inner.neighbor_cache.reset_expiry_if_existing(
-                    (iface.handle, IpAddr::V4(src_addr)),
-                    HardwareAddress::Ethernet(eth_src),
-                    now,
-                );
+                self.inner
+                    .confirm_reachable(iface, IpAddr::V4(src_addr), HardwareAddress::Ethernet(eth_src), now);
             }
             dst
         };
@@ -2251,9 +2277,7 @@ impl<'d> Stack<'d> {
             if let Some(ll_src) = ll_src
                 && dst == DstKind::Unicast
             {
-                self.inner
-                    .neighbor_cache
-                    .reset_expiry_if_existing((iface.handle, IpAddr::V6(src_addr)), ll_src, now);
+                self.inner.confirm_reachable(iface, IpAddr::V6(src_addr), ll_src, now);
             }
             dst
         };
@@ -7814,6 +7838,41 @@ pub(crate) mod test {
     }
 
     const OTHER_HW: EthernetAddress = EthernetAddress([0x02, 0, 0, 0, 0, 0x02]);
+
+    /// Forwarded traffic never names the gateway, so a unicast frame from the
+    /// gateway's link address confirms the gateway's entry: it stays reachable
+    /// under steady off-link traffic instead of expiring and making the next
+    /// reply wait for a fresh resolution. A frame from another address leaves it.
+    #[test]
+    fn test_off_link_traffic_confirms_gateway() {
+        let (mut stack, rx, _tx) = test_stack(Medium::Ethernet);
+        let iface = IfaceHandle::new(0);
+        stack.routes_mut().add_default_ipv4_route(REMOTE_V4, iface).unwrap();
+        let lifetime = crate::neighbor::NeighborCache::ENTRY_LIFETIME;
+        let gateway_hw = HardwareAddress::Ethernet(OTHER_HW);
+        stack
+            .neighbor_cache_mut()
+            .insert(iface, REMOTE_V4.into(), gateway_hw, Instant::ZERO + lifetime)
+            .unwrap();
+        let off_link = Ipv4Addr::new(10, 9, 9, 9);
+        let datagram = udp_datagram(off_link.into(), 1000, OUR_V4.into(), 2000, b"hi");
+        let packet = ipv4_packet(off_link, OUR_V4, IpProtocol::Udp, &datagram);
+        let expiry = |stack: &Stack| match stack.neighbor_cache().get(iface, REMOTE_V4.into()).unwrap().state {
+            NeighborState::Reachable { expires_at, .. } => Some(expires_at),
+            _ => None,
+        };
+
+        let other_router = EthernetAddress([0x02, 0, 0, 0, 0, 0x03]);
+        rx.borrow_mut()
+            .push_back(eth_frame_from(other_router, OUR_HW, EthernetProtocol::Ipv4, &packet));
+        stack.poll(Instant::from_secs(50));
+        assert_eq!(expiry(&stack), Some(Instant::ZERO + lifetime));
+
+        rx.borrow_mut()
+            .push_back(eth_frame_from(OTHER_HW, OUR_HW, EthernetProtocol::Ipv4, &packet));
+        stack.poll(Instant::from_secs(50));
+        assert_eq!(expiry(&stack), Some(Instant::from_secs(50) + lifetime));
+    }
 
     /// An IPv4 packet whose version nibble says otherwise is dropped, even when
     /// the frame's ethertype says IPv4 and the packet would otherwise be answered.
